@@ -15,6 +15,17 @@ def _clamp(x: float, lo: float, hi: float) -> float:
     return lo if x < lo else hi if x > hi else x
 
 
+def lock_pose_key(kind: str, rot: int, col: int) -> str:
+    """Stable Mind content key for a locked (kind, rotation, column) pose."""
+    k = str(kind or "?").strip() or "?"
+    return f"pose:{k}:r{int(rot) % 4}:c{int(col)}"
+
+
+def lock_pose_rc_key(rot: int, col: int) -> str:
+    """Kind-agnostic pose key (rot, col) for packing credit."""
+    return f"pose:r{int(rot) % 4}:c{int(col)}"
+
+
 # Observable effect labels inferred from world deltas (not from the cipher).
 EFFECTS = ("left", "right", "rotate", "hard", "noop", "blocked", "unknown")
 

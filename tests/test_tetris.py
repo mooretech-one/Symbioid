@@ -612,15 +612,15 @@ def test_network_primary_graph_weight_floor_allows_co_lead():
 
 
 def test_build_symbioid_band_b_active_caps():
-    """Band B: wider WM + larger policy registries for network-primary learning."""
+    """Band B+: wider WM + larger policy registries for network-primary learning."""
     import tetris_demo as mod
 
     w = TetrisWorld(rng=Random(0), gravity_interval=9999)
     s = mod.build_symbioid(w)
-    assert s.innerface.max_active_senses == 224
-    assert s.innerface.max_active_syncs == 112
-    assert s.innerface.max_active_integrates == 112
-    assert s.innerface.max_active_integrates_per_channel == 8
+    assert s.innerface.max_active_senses == 256
+    assert s.innerface.max_active_syncs == 128
+    assert s.innerface.max_active_integrates == 128
+    assert s.innerface.max_active_integrates_per_channel == 10
     assert s.mind.max_follows_registry == 4096
     assert s.mind.max_integrates_registry == 4096
     assert s.mind.policy_registry_priority is True
@@ -632,7 +632,7 @@ def test_build_symbioid_band_b_active_caps():
     for i in range(300):
         s.innerface._activate(f"{s.id}:sense:cap{i}", "sense")
     n_sense = sum(1 for v in s.innerface.active_ids.values() if v == "sense")
-    assert n_sense <= 224
+    assert n_sense <= 256
 
 
 def test_network_primary_tick_prefers_symbioid_intent():
@@ -1289,20 +1289,57 @@ def test_apply_eligibility_valence_raises_keys():
 def test_apply_lock_credit_landing_and_eligibility():
     import tetris_demo as mod
     from symbioid import Symbioid
-    from symbioid.world.tetris_learn import TetrisCoach
+    from symbioid.world.tetris_learn import TetrisCoach, lock_pose_key, lock_pose_rc_key
 
     s = Symbioid(install_constitution=False)
     coach = TetrisCoach(rng=Random(0))
     coach.last_reward = 80.0
     coach.last_lock_cells = [(18, 3), (18, 4)]
+    coach.last_lock_pose = ("T", 2, 5)
     win = mod.EligibilityWindow(max_ticks=8)
     win.push(["traj:key:1"])
     stats = mod.apply_lock_credit(s, coach, win, poles=None)
     assert stats["landing"] >= 2
+    assert stats["pose"] >= 2
     assert stats["eligibility"] >= 1
     assert len(win) == 0  # cleared after credit
     assert s.mind.valence_of(content_key="cell_r18_c03:place") > 0.0
     assert s.mind.valence_of(content_key="traj:key:1") > 0.0
+    assert s.mind.valence_of(content_key=lock_pose_key("T", 2, 5)) > 0.0
+    assert s.mind.valence_of(content_key=lock_pose_rc_key(2, 5)) > 0.0
+
+
+def test_lock_pose_keys():
+    from symbioid.world.tetris_learn import lock_pose_key, lock_pose_rc_key
+
+    assert lock_pose_key("I", 5, 3) == "pose:I:r1:c3"
+    assert lock_pose_rc_key(5, 3) == "pose:r1:c3"
+
+
+def test_run_multi_game_metric_graph_weight_and_warm_start():
+    import tetris_demo as mod
+
+    seen: dict = {}
+
+    def _setup(s):
+        seen["warm_start"] = bool(s.mind.warm_start_actions)
+
+    rows, summary = mod.run_multi_game_metric(
+        games=1,
+        max_frames=80,
+        seed=3,
+        eligibility_window=4,
+        use_eligibility=True,
+        map_threshold=1,
+        verbose=False,
+        graph_weight=0.45,
+        c_streak_bonus=0.1,
+        warm_start=False,
+        mind_setup=_setup,
+    )
+    assert seen.get("warm_start") is False
+    assert len(rows) == 1
+    assert summary["n"] == 1.0
 
 
 def test_summarize_and_multi_game_metric_smoke():

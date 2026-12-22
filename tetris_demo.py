@@ -58,7 +58,12 @@ from symbioid.world.tetris import (
     TetrisWorld,
     piece_cells,
 )
-from symbioid.world.tetris_learn import TetrisCoach, pose_hole_features
+from symbioid.world.tetris_learn import (
+    TetrisCoach,
+    lock_pose_key,
+    lock_pose_rc_key,
+    pose_hole_features,
+)
 
 # Stable host id so Thought/Action content keys match across runs
 HOST_ID = "sym-tetris-byte-learner"
@@ -209,6 +214,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--no-warm-start",
         action="store_true",
         help="Disable positive prior on newly minted Action poles (TFT nice).",
+    )
+    p.add_argument(
+        "--graph-weight",
+        type=float,
+        default=GRAPH_PLACEMENT_WEIGHT,
+        help=(
+            "Network vs coach blend in choose_target "
+            f"(default {GRAPH_PLACEMENT_WEIGHT}; higher = more graph heat)."
+        ),
     )
     return p.parse_args(argv)
 
@@ -1219,6 +1233,44 @@ def apply_lock_valence_to_landing_cells(
     return touched
 
 
+def apply_lock_valence_to_pose(
+    s: Symbioid,
+    pose: tuple | None,
+    reward: float,
+    *,
+    scale: float = CREDIT_SCALE,
+    neg_scale: float = CREDIT_NEG_SCALE,
+    strength: float = 0.85,
+    apply_place_keys: bool = True,
+) -> int:
+    """
+    Credit the locked (kind, rot, col) pose — not landing cells (those are
+    ``apply_lock_valence_to_landing_cells``).
+
+    Writes ``pose:{kind}:r{rot}:c{col}`` and ``pose:r{rot}:c{col}``.
+    """
+    if not pose or len(pose) < 3:
+        return 0
+    if not apply_place_keys:
+        return 0
+    kind, rot, col = pose[0], pose[1], pose[2]
+    delta = credit_delta(reward, scale=scale, neg_scale=neg_scale) * float(strength)
+    if abs(delta) < 1e-12:
+        return 0
+    keys = (lock_pose_key(str(kind), int(rot), int(col)), lock_pose_rc_key(int(rot), int(col)))
+    touched = 0
+    seen: set[str] = set()
+    for i, ck in enumerate(keys):
+        if ck in seen:
+            continue
+        seen.add(ck)
+        # Kind-agnostic key is a weaker generalisation of the same pose.
+        d = delta if i == 0 else delta * 0.5
+        s.mind.note_valence(content_key=ck, delta=d)
+        touched += 1
+    return touched
+
+
 @dataclass
 class EligibilityWindow:
     """
@@ -1329,6 +1381,7 @@ def apply_lock_credit(
     skip_place_on_topout: bool = CREDIT_SKIP_PLACE_ON_TOPOUT,
     place_leak: float = PLACE_VALENCE_LEAK,
     neg_scale: float = CREDIT_NEG_SCALE,
+    c_streak_bonus: float | None = None,
 ) -> dict[str, int]:
     """
     Full P1 lock credit + P0 hygiene: asymmetric negatives, optional skip of
@@ -1343,6 +1396,7 @@ def apply_lock_credit(
     """
     stats: dict[str, Any] = {
         "landing": 0,
+        "pose": 0,
         "eligibility": 0,
         "pushed": 0,
         "place_leak": 0,
@@ -1369,10 +1423,14 @@ def apply_lock_credit(
         window.push(keys)
         stats["pushed"] = 1 if len(window) > before else 0
     lock_cells = list(getattr(coach, "last_lock_cells", None) or [])
-    # Candidate grudge keys (place synth + eligibility) before window clear
+    lock_pose = getattr(coach, "last_lock_pose", None)
+    # Candidate grudge keys (place synth + pose + eligibility) before window clear
     grudge: set[str] = set()
     for r, c in lock_cells:
         grudge.add(f"cell_r{int(r):02d}_c{int(c):02d}:place")
+    if lock_pose and len(lock_pose) >= 3:
+        grudge.add(lock_pose_key(str(lock_pose[0]), int(lock_pose[1]), int(lock_pose[2])))
+        grudge.add(lock_pose_rc_key(int(lock_pose[1]), int(lock_pose[2])))
     grudge.update(window.credited_keys().keys())
     if lock_cells:
         stats["landing"] = apply_lock_valence_to_landing_cells(
@@ -1382,6 +1440,13 @@ def apply_lock_credit(
             neg_scale=neg_scale,
             apply_place_keys=apply_place,
         )
+    stats["pose"] = apply_lock_valence_to_pose(
+        s,
+        lock_pose,
+        reward,
+        neg_scale=neg_scale,
+        apply_place_keys=apply_place,
+    )
     # Eligibility: on top-out skip entirely (same death-spiral as place keys)
     if not topped:
         stats["eligibility"] = apply_eligibility_valence(
@@ -1413,7 +1478,9 @@ def apply_lock_credit(
         stats["round"] = "C"
         s.mind.note_round("C", source="env", channel="tetris")
         # Optional soft shaping: tiny positive board valence while on a C-streak
-        bonus = float(C_STREAK_BONUS)
+        bonus = float(
+            C_STREAK_BONUS if c_streak_bonus is None else c_streak_bonus
+        )
         if bonus > 0.0:
             streak = int(getattr(s.mind.tft, "c_streak", 0) or 0)
             if streak >= 2:
@@ -1513,6 +1580,9 @@ def run_multi_game_metric(
     map_threshold: int = 1,
     verbose: bool = False,
     mind_setup: Any = None,
+    graph_weight: float | None = None,
+    c_streak_bonus: float = 0.0,
+    warm_start: bool = True,
 ) -> tuple[list[GameMetric], dict[str, float]]:
     """
     Headless multi-game placement metric (no pygame display).
@@ -1544,10 +1614,14 @@ def run_multi_game_metric(
     s = build_symbioid(
         world, spectral=bool(spectral), spectral_primary=bool(spectral_primary)
     )
+    gw = GRAPH_PLACEMENT_WEIGHT if graph_weight is None else float(graph_weight)
+    coach.graph_placement_weight = gw
+    coach.graph_placement_bonus = CachedGraphPlacementBonus(s)
+    s.mind.warm_start_actions = bool(warm_start)
+    headless_c_streak = float(c_streak_bonus or 0.0)
+    # mind_setup last so A/B harnesses can override TFT / warm-start
     if callable(mind_setup):
         mind_setup(s)
-    coach.graph_placement_weight = float(GRAPH_PLACEMENT_WEIGHT)
-    coach.graph_placement_bonus = CachedGraphPlacementBonus(s)
     win_n = int(eligibility_window) if use_eligibility else 0
     elig = EligibilityWindow(max_ticks=win_n)
     s.start_processes()
@@ -1637,7 +1711,11 @@ def run_multi_game_metric(
                         ),
                     )
                     apply_lock_credit(
-                        s, coach, elig, poles=last_cmd_poles
+                        s,
+                        coach,
+                        elig,
+                        poles=last_cmd_poles,
+                        c_streak_bonus=headless_c_streak,
                     )
                     s._last_d_holes = float(  # type: ignore[attr-defined]
                         getattr(coach, "last_d_holes", 0.0) or 0.0
@@ -2561,6 +2639,7 @@ def main(argv: list[str] | None = None) -> None:
     if bool(getattr(args, "headless", False)):
         use_elig = not bool(getattr(args, "no_eligibility", False))
         win = int(getattr(args, "eligibility_window", 24) or 0)
+        gw = float(getattr(args, "graph_weight", GRAPH_PLACEMENT_WEIGHT))
         rows, summary = run_multi_game_metric(
             games=int(args.games),
             max_frames=int(args.max_frames),
@@ -2570,11 +2649,14 @@ def main(argv: list[str] | None = None) -> None:
             spectral=want_spectral,
             spectral_primary=want_primary,
             verbose=True,  # always print metric lines in headless
+            graph_weight=gw,
+            c_streak_bonus=float(getattr(args, "c_streak_bonus", 0.0) or 0.0),
+            warm_start=not bool(getattr(args, "no_warm_start", False)),
         )
         print(
             f"\n=== multi-game metric (n={int(summary['n'])}) "
             f"eligibility={'on' if use_elig and win > 0 else 'off'} "
-            f"window={win} seed={args.seed} ===",
+            f"window={win} seed={args.seed} graph_weight={gw} ===",
             flush=True,
         )
         for r in rows:
@@ -2618,7 +2700,9 @@ def main(argv: list[str] | None = None) -> None:
     # Co-lead blend: network heat + coach residual (research 2026-07-26).
     # Floor clamp in choose_target is 0.35 so 0.60 is honored.
     # Phase 3: batch Mind/field locks once per choose_target via prepare().
-    coach.graph_placement_weight = float(GRAPH_PLACEMENT_WEIGHT)
+    coach.graph_placement_weight = float(
+        getattr(args, "graph_weight", GRAPH_PLACEMENT_WEIGHT)
+    )
     coach.graph_placement_bonus = CachedGraphPlacementBonus(s)
 
     mem_path = Path(args.memory)
